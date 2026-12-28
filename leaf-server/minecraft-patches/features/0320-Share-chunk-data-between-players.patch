@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duranaaron <aaronduran2107@gmail.com>
+Date: Mon, 28 Dec 2026 12:09:03 +0100
+Subject: [PATCH] Share chunk data between players
+
+
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 18d8d65e8a1d128ce8e737650cb9452c4379773b..011e57c452ca6ea5b8a434b1f2847068f83a20b0 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -76,12 +76,16 @@ public class ClientboundLevelChunkPacketData {
+             }
+         }
+         // Leaf end - Optimize chunk packet construction
++        // Leaf start - Share chunk data between players
++        if (chunkPacketInfo == null) {
++            this.buffer = org.dreeam.leaf.util.SharedChunkData.get(levelChunk, ClientboundLevelChunkPacketData::buildBuffer);
++        } else {
++        // Leaf end - Share chunk data between players
+         this.buffer = new byte[calculateChunkSize(levelChunk)];
+         // Paper start - Anti-Xray - Add chunk packet info
+-        if (chunkPacketInfo != null) {
+             chunkPacketInfo.setBuffer(this.buffer);
+-        }
+         extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk, chunkPacketInfo);
++        } // Leaf - Share chunk data between players
+         this.blockEntitiesData = Lists.newArrayList();
+         int totalTileEntities = 0; // Paper - Handle oversized block entities in chunks
+ 
+@@ -107,6 +111,16 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
++    // Leaf start - Share chunk data between players
++    private static byte[] buildBuffer(final LevelChunk chunk) {
++        final byte[] ret = new byte[calculateChunkSize(chunk)];
++        final ByteBuf buffer = Unpooled.wrappedBuffer(ret);
++        buffer.writerIndex(0);
++        extractChunkData(new FriendlyByteBuf(buffer), chunk, null);
++        return ret;
++    }
++    // Leaf end - Share chunk data between players
++
+     private static int calculateChunkSize(final LevelChunk chunk) {
+         int total = 0;
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index ea25dba6ae1253a5a024b6134f67c4a1753c9266..4e6fb95f0073ea41b19fee1df4bea734d8d42a09 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -145,6 +145,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     // CraftBukkit start
+     public final io.papermc.paper.antixray.ChunkPacketBlockController chunkPacketBlockController; // Paper - Anti-Xray
++    public final org.dreeam.leaf.util.SharedChunkData.Recent leaf$recentChunkData = new org.dreeam.leaf.util.SharedChunkData.Recent(); // Leaf - Share chunk data between players
+     private final CraftWorld world;
+     public org.bukkit.generator.@Nullable ChunkGenerator generator;
+ 
+diff --git a/net/minecraft/world/level/block/entity/SkullBlockEntity.java b/net/minecraft/world/level/block/entity/SkullBlockEntity.java
+index 815c2e28fd2d6aa903b889db34dffa476a94ea3a..614c986bd73c23747fcca1922cf747a89c811ca4 100644
+--- a/net/minecraft/world/level/block/entity/SkullBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/SkullBlockEntity.java
+@@ -76,8 +76,21 @@ public class SkullBlockEntity extends BlockEntity {
+ 
+     @Override
+     public CompoundTag getUpdateTag(final HolderLookup.Provider registries) {
+-        return this.saveCustomOnly(registries);
++        // Leaf start - Share chunk data between players
++        if (this.customName != null || this.getPersistentLore() != null || !this.persistentDataContainer.isEmpty()) {
++            return this.saveCustomOnly(registries);
++        }
++        if (this.sentTag == null || this.sentOwner != this.owner || this.sentNoteBlockSound != this.noteBlockSound) {
++            this.sentTag = this.saveCustomOnly(registries);
++            this.sentOwner = this.owner;
++            this.sentNoteBlockSound = this.noteBlockSound;
++        }
++        return this.sentTag;
+     }
++    private @Nullable CompoundTag sentTag;
++    private @Nullable ResolvableProfile sentOwner;
++    private @Nullable Identifier sentNoteBlockSound;
++    // Leaf end - Share chunk data between players
+ 
+     @Override
+     protected void applyImplicitComponents(final DataComponentGetter components) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 6f09bd8c56507a2ac698f01f395085a195bdadf2..f6acf2a5aa8ffe1ac3f88815d07c63d1c0bdfe49 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -163,6 +163,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     public boolean leaf$tickingBlocksDirty = true;
+     public int[] leaf$tickingCount = {};
+     // Leaf end - optimize random tick
++    public org.dreeam.leaf.util.@Nullable SharedChunkData leaf$sharedData; // Leaf - Share chunk data between players
+ 
+     public LevelChunk(final Level level, final ChunkPos pos) {
+         this(level, pos, UpgradeData.EMPTY, new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, null, null, null);
