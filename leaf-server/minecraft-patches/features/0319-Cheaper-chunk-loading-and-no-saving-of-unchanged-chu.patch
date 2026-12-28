@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duranaaron <aaronduran2107@gmail.com>
+Date: Mon, 28 Dec 2026 01:34:25 +0100
+Subject: [PATCH] Cheaper chunk loading and no saving of unchanged chunks
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index d651e131f5a6cf5e566af50b15694b0cc0c0c6b0..c1be38c9b1f7eee5fa2b6a4a85c4450d2ce0ad64 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -1678,6 +1678,7 @@ public final class NewChunkHolder {
+ 
+         final boolean forceNoSaveChunk = PlatformHooks.get().forceNoSave(chunk);
+ 
++        if (chunk instanceof LevelChunk levelChunk) levelChunk.compareToDisk(); // Leaf - Do not save chunks nobody changed
+         // can only synchronously save worldgen chunks during shutdown
+         boolean canSaveChunk = !forceNoSaveChunk && (chunk != null && ((shutdown || chunk instanceof LevelChunk) && chunk.isUnsaved()));
+         boolean canSavePOI = !forceNoSaveChunk && (poi != null && poi.isDirty());
+@@ -1716,6 +1717,7 @@ public final class NewChunkHolder {
+             return false;
+         }
+         // Leaf end - disable world data saving
++        if (chunk instanceof LevelChunk levelChunk) levelChunk.compareToDisk(); // Leaf - Do not save chunks nobody changed
+         if (!chunk.isUnsaved()) {
+             return false;
+         }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index 7463cf5bf871033a0e5f6d54dd0d427c474d7cd4..bed8fb7c51696ad63124a556cd130f2190d25ca0 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -340,6 +340,7 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+ 
+             try {
+                 // run converters
++                final int storedVersion = net.minecraft.nbt.NbtUtils.getDataVersion(data); // Leaf - Do not save chunks nobody changed
+                 final CompoundTag converted = this.world.getChunkSource().chunkMap.upgradeChunkTag(data);
+ 
+                 // unpack the data
+@@ -357,6 +358,13 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+                     new ChunkPos(this.chunkX, this.chunkZ)
+                 );
+ 
++                // Leaf start - Do not save chunks nobody changed
++                if (chunkData != null && chunkData.matchesDisk(storedVersion, this.chunkX, this.chunkZ)
++                    && chunk instanceof net.minecraft.world.level.chunk.ImposterProtoChunk full && full.isLightCorrect()) {
++                    full.getWrapped().markMatchesDisk(chunkData.blockEntities());
++                }
++                // Leaf end - Do not save chunks nobody changed
++
+                 return new TaskResult<>(new ReadChunk(chunk, chunkData), null);
+             } catch (final Throwable thr2) {
+                 LOGGER.error("Failed to parse chunk data for task: " + this.toString() + ", chunk data will be lost", thr2);
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+index ce1cd4e455bd94ac3747a9288f306197f60875c1..205d5faf662e85f828aa3cb5ee59105f83831962 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/SWMRNibbleArray.java
+@@ -142,6 +142,27 @@ public final class SWMRNibbleArray {
+         return stringBuilder.toString();
+     }
+ 
++    // Leaf start - Do not save chunks nobody changed
++    public long saveStateHash() {
++        synchronized (this) {
++            final int state = this.stateVisible;
++            if (state == INIT_STATE_NULL || state == INIT_STATE_UNINIT) {
++                return state;
++            }
++            final byte[] data = this.storageVisible;
++            long any = 0L;
++            long hash = state;
++            for (int i = 0; i < ARRAY_SIZE; i += Long.BYTES) {
++                final long value = (long)LONG_VIEW.get(data, i);
++                any |= value;
++                hash = (hash ^ value) * 0x9E3779B97F4A7C15L;
++                hash ^= hash >>> 32;
++            }
++            return any == 0L ? (state == INIT_STATE_INIT ? INIT_STATE_UNINIT : INIT_STATE_NULL) : hash;
++        }
++    }
++    // Leaf end - Do not save chunks nobody changed
++
+     public SaveState getSaveState() {
+         return this.getSaveState(true);
+     }
+diff --git a/net/minecraft/server/level/ChunkHolder.java b/net/minecraft/server/level/ChunkHolder.java
+index cd5a325d37f617431ceb568a655701601618198f..6f75b8b7021f118ab9c6cdd1667543780f820b74 100644
+--- a/net/minecraft/server/level/ChunkHolder.java
++++ b/net/minecraft/server/level/ChunkHolder.java
+@@ -246,7 +246,7 @@ public class ChunkHolder extends GenerationChunkHolder implements ca.spottedleaf
+             return false;
+         }
+ 
+-        chunk.markUnsaved();
++        chunk.markLightUnsaved(); // Leaf - Do not save chunks nobody changed
+         LevelChunk tickingChunk = this.playersSentChunkTo.size() == 0 ? null : this.getChunkToSend(); // Paper - rewrite chunk system
+         if (tickingChunk == null) {
+             return false;
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 01a205eca9627736004a8e91e43b8aaa71a892f1..bec4bcd8aac26e38d408f2ad225190aeb15eb217 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -345,6 +345,12 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         this.unsaved = true;
+     }
+ 
++    // Leaf start - Do not save chunks nobody changed
++    public void markLightUnsaved() {
++        this.markUnsaved();
++    }
++    // Leaf end - Do not save chunks nobody changed
++
+     public boolean tryMarkSaved() {
+         if (this.unsaved) {
+             this.unsaved = false;
+diff --git a/net/minecraft/world/level/chunk/ImposterProtoChunk.java b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+index 3b346da37c2c9e0bb64898cc48746f270899a728..53ab6eb6afafa9d15378bbe6df6d88827cc10a1a 100644
+--- a/net/minecraft/world/level/chunk/ImposterProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+@@ -210,6 +210,13 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+         this.wrapped.markUnsaved();
+     }
+ 
++    // Leaf start - Do not save chunks nobody changed
++    @Override
++    public void markLightUnsaved() {
++        this.wrapped.markLightUnsaved();
++    }
++    // Leaf end - Do not save chunks nobody changed
++
+     @Override
+     public boolean canBeSerialized() {
+         return false;
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 60711b49fd710c3a9c172af6fe5f6b214b1a94d7..6f09bd8c56507a2ac698f01f395085a195bdadf2 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -761,8 +761,108 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         // Paper end
+     }
+ 
++    // Leaf start - Do not save chunks nobody changed
++    private boolean comparableToDisk;
++    private long storedLightHash;
++    private long storedBlockEntityHash;
++    private Object @Nullable [] storedSections;
++    private int storedSectionWrites;
++    private boolean lightUnsaved;
++
++    public void markMatchesDisk(final java.util.List<CompoundTag> blockEntityTags) {
++        this.tryMarkSaved();
++        this.storedLightHash = this.computeLightHash();
++        this.storedBlockEntityHash = org.dreeam.leaf.util.NbtHash.unordered(blockEntityTags);
++        this.storedSections = this.collectSectionStorage();
++        this.storedSectionWrites = this.countSectionWrites();
++        this.comparableToDisk = true;
++    }
++
++    private Object[] collectSectionStorage() {
++        final LevelChunkSection[] sections = this.getSections();
++        final Object[] ret = new Object[sections.length * 4];
++        int index = 0;
++        for (final LevelChunkSection section : sections) {
++            ret[index++] = section.getStates();
++            ret[index++] = section.getStates().data;
++            ret[index++] = section.getBiomes();
++            ret[index++] = ((PalettedContainer<?>)section.getBiomes()).data;
++        }
++        return ret;
++    }
++
++    private int countSectionWrites() {
++        int ret = 0;
++        for (final LevelChunkSection section : this.getSections()) {
++            ret += section.getStates().leaf$writes + ((PalettedContainer<?>)section.getBiomes()).leaf$writes;
++        }
++        return ret;
++    }
++
++    private boolean sectionsChanged() {
++        if (this.countSectionWrites() != this.storedSectionWrites) {
++            return true;
++        }
++        final Object[] current = this.collectSectionStorage();
++        for (int i = 0; i < current.length; ++i) {
++            if (current[i] != this.storedSections[i]) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    @Override
++    public void markLightUnsaved() {
++        if (this.comparableToDisk) {
++            this.lightUnsaved = true;
++        } else {
++            this.markUnsaved();
++        }
++    }
++
++    public void compareToDisk() {
++        if (!this.comparableToDisk || super.isUnsaved()) {
++            return;
++        }
++        if (this.sectionsChanged()) {
++            this.markUnsaved();
++            return;
++        }
++        if (this.lightUnsaved && this.computeLightHash() == this.storedLightHash) {
++            this.lightUnsaved = false;
++        }
++        if (!this.lightUnsaved && this.computeBlockEntityHash() != this.storedBlockEntityHash) {
++            this.markUnsaved();
++        }
++    }
++
++    private long computeBlockEntityHash() {
++        final java.util.List<CompoundTag> tags = new java.util.ArrayList<>();
++        for (final BlockPos pos : this.getBlockEntitiesPos()) {
++            final CompoundTag tag = this.getBlockEntityNbtForSaving(pos, this.level.registryAccess());
++            if (tag != null) {
++                tags.add(tag);
++            }
++        }
++        return org.dreeam.leaf.util.NbtHash.unordered(tags);
++    }
++
++    private long computeLightHash() {
++        long hash = 1L;
++        for (final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray nibble : this.starlight$getBlockNibbles()) {
++            hash = hash * 0x9E3779B97F4A7C15L + nibble.saveStateHash();
++        }
++        for (final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray nibble : this.starlight$getSkyNibbles()) {
++            hash = hash * 0x9E3779B97F4A7C15L + nibble.saveStateHash();
++        }
++        return hash;
++    }
++    // Leaf end - Do not save chunks nobody changed
++
+     @Override
+     public boolean isUnsaved() {
++        if (this.lightUnsaved) return true; // Leaf - Do not save chunks nobody changed
+         // Paper start - rewrite chunk system
+         final long gameTime = this.level.getGameTime();
+         if (((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.blockTicks).moonrise$isDirty(gameTime)
+@@ -784,6 +884,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         ((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.fluidTicks).moonrise$clearDirty();
+ 
+         super.tryMarkSaved();
++        // Leaf start - Do not save chunks nobody changed
++        this.lightUnsaved = false;
++        this.comparableToDisk = false;
++        this.storedSections = null;
++        // Leaf end - Do not save chunks nobody changed
+ 
+         return true;
+     }
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 894c60a69bb50df517e714476f2637c45b81d322..2b9f9d38390d7f2e669f777d3fe8bf9b52b7d559 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -18,17 +18,10 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private PalettedContainer<Holder<Biome>> biomes; // CraftBukkit - read/write
+ 
+     // Paper start - block counting
+-    private static final it.unimi.dsi.fastutil.shorts.ShortArrayList FULL_LIST = new it.unimi.dsi.fastutil.shorts.ShortArrayList(16*16*16);
+-    static {
+-        for (short i = 0; i < (16*16*16); ++i) {
+-            FULL_LIST.add(i);
+-        }
+-    }
+-
+     private boolean isClient;
+     private static final short CLIENT_FORCED_SPECIAL_COLLIDING_BLOCKS = (short)9999;
+     private short specialCollidingBlocks;
+-    private final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = new ca.spottedleaf.moonrise.common.list.ShortList();
++    private ca.spottedleaf.moonrise.common.list.@org.jspecify.annotations.Nullable ShortList tickingBlocks; // Leaf - Cheaper chunk loading - built on first use
+     // Leaf start - Async block reads for LevelChunkSection
+     private int blockModificationCount;
+     private static final java.lang.invoke.VarHandle BLOCK_MODIFICATION_COUNT_HANDLE;
+@@ -49,8 +42,30 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+     @Override
+     public final ca.spottedleaf.moonrise.common.list.ShortList moonrise$getTickingBlockList() {
+-        return this.tickingBlocks;
++        // Leaf start - Cheaper chunk loading
++        final ca.spottedleaf.moonrise.common.list.ShortList current = this.tickingBlocks;
++        return current != null ? current : (this.tickingBlocks = this.collectTickingBlocks());
++        // Leaf end - Cheaper chunk loading
+     }
++
++    // Leaf start - Cheaper chunk loading
++    private ca.spottedleaf.moonrise.common.list.ShortList collectTickingBlocks() {
++        final ca.spottedleaf.moonrise.common.list.ShortList ret = new ca.spottedleaf.moonrise.common.list.ShortList();
++        if (this.tickingBlockCount == 0) {
++            return ret;
++        }
++        ret.setMinCapacity(this.tickingBlockCount);
++        final PalettedContainer.Data<BlockState> data = this.states.data;
++        final Palette<BlockState> palette = data.palette();
++        final net.minecraft.util.BitStorage storage = data.storage();
++        for (int i = 0, size = storage.getSize(); i < size; ++i) {
++            if (palette.valueFor(storage.get(i)).isRandomlyTicking()) {
++                ret.add((short)i);
++            }
++        }
++        return ret;
++    }
++    // Leaf end - Cheaper chunk loading
+     // Paper end - block counting
+ 
+     private LevelChunkSection(final LevelChunkSection source) {
+@@ -140,7 +155,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+         final boolean oldTicking = oldState.isRandomlyTicking();
+         final boolean newTicking = newState.isRandomlyTicking();
+-        if (oldTicking != newTicking) {
++        if (oldTicking != newTicking && this.tickingBlocks != null) { // Leaf - Cheaper chunk loading
+             final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
+             final short position = (short)(x | (z << 4) | (y << (4+4)));
+ 
+@@ -225,7 +240,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.tickingBlockCount = (short)0;
+         this.tickingFluidCount = (short)0;
+         this.specialCollidingBlocks = (short)0;
+-        this.tickingBlocks.clear();
++        this.tickingBlocks = null; // Leaf - Cheaper chunk loading
+ 
+         if (this.maybeHas((final BlockState state) -> !state.isAir())) {
+             final PalettedContainer.Data<BlockState> data = this.states.data;
+@@ -233,19 +248,30 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             final int paletteSize = palette.getSize();
+             final net.minecraft.util.BitStorage storage = data.storage();
+ 
+-            final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<it.unimi.dsi.fastutil.shorts.ShortArrayList> counts;
++            // Leaf start - Cheaper chunk loading
++            final it.unimi.dsi.fastutil.ints.Int2IntMap sparseCounts;
++            final int[] counts;
+             if (paletteSize == 1) {
+-                counts = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(1);
+-                counts.put(0, FULL_LIST);
++                sparseCounts = null;
++                counts = new int[]{16 * 16 * 16};
++            } else if (storage.getBits() <= 8) {
++                sparseCounts = null;
++                counts = new int[1 << storage.getBits()];
++                storage.getAll((final int id) -> ++counts[id]);
+             } else {
+-                counts = ((ca.spottedleaf.moonrise.patches.block_counting.BlockCountingBitStorage)storage).moonrise$countEntries();
++                final it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap byId = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap(512);
++                storage.getAll((final int id) -> byId.addTo(id, 1));
++                sparseCounts = byId;
++                counts = byId.keySet().toIntArray();
+             }
+ 
+-            for (final java.util.Iterator<it.unimi.dsi.fastutil.ints.Int2ObjectMap.Entry<it.unimi.dsi.fastutil.shorts.ShortArrayList>> iterator = counts.int2ObjectEntrySet().fastIterator(); iterator.hasNext();) {
+-                final it.unimi.dsi.fastutil.ints.Int2ObjectMap.Entry<it.unimi.dsi.fastutil.shorts.ShortArrayList> entry = iterator.next();
+-                final int paletteIdx = entry.getIntKey();
+-                final it.unimi.dsi.fastutil.shorts.ShortArrayList coordinates = entry.getValue();
+-                final int paletteCount = coordinates.size();
++            for (int i = 0; i < counts.length; ++i) {
++                final int paletteIdx = sparseCounts == null ? i : counts[i];
++                final int paletteCount = sparseCounts == null ? counts[i] : sparseCounts.get(paletteIdx);
++                if (paletteCount == 0) {
++                    continue;
++                }
++                // Leaf end - Cheaper chunk loading
+ 
+                 final BlockState state = palette.valueFor(paletteIdx);
+ 
+@@ -258,18 +284,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                 }
+                 this.nonEmptyBlockCount += (short)paletteCount;
+                 if (state.isRandomlyTicking()) {
+-                    this.tickingBlockCount += (short) paletteCount;
+-                    final short[] raw = coordinates.elements();
+-                    final int rawLen = raw.length;
+-
+-                    final ca.spottedleaf.moonrise.common.list.ShortList tickingBlocks = this.tickingBlocks;
+-
+-                    tickingBlocks.setMinCapacity(Math.min((rawLen + tickingBlocks.size()) * 3 / 2, 16 * 16 * 16));
+-
+-                    java.util.Objects.checkFromToIndex(0, paletteCount, raw.length);
+-                    for (int i = 0; i < paletteCount; ++i) {
+-                        tickingBlocks.add(raw[i]);
+-                    }
++                    this.tickingBlockCount += (short) paletteCount; // Leaf - Cheaper chunk loading
+                 }
+ 
+                 final FluidState fluid = state.getFluidState();
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 5b108b18ff88eb86096e12920c4f291e7cb61de3..6e9c5b53beb5905e63a58826888b743d86d60303 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -25,6 +25,7 @@ import org.jspecify.annotations.Nullable;
+ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainerRO<T> {
+     private static final int MIN_PALETTE_BITS = 0;
+     public volatile PalettedContainer.Data<T> data; // Paper - optimise collisions - public
++    public int leaf$writes; // Leaf - Do not save chunks nobody changed
+     private final Strategy<T> strategy;
+     private final T @Nullable [] presetValues; // Paper - Anti-Xray - Add preset values
+     //private final ThreadingDetector threadingDetector = new ThreadingDetector("PalettedContainer"); // Paper - unused
+@@ -230,6 +231,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     private T getAndSet(final int index, final T value) {
++        ++this.leaf$writes; // Leaf - Do not save chunks nobody changed
+         // Paper start - optimise palette reads
+         final int paletteIdx = this.data.palette.idFor(value, this);
+         final PalettedContainer.Data<T> data = this.data;
+@@ -249,6 +251,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     private void set(final int index, final T value) {
++        ++this.leaf$writes; // Leaf - Do not save chunks nobody changed
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
+     }
+@@ -318,6 +321,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.acquire();
+ 
+         try {
++            ++this.leaf$writes; // Leaf - Do not save chunks nobody changed
+             int newBits = buffer.readByte();
+             PalettedContainer.Data<T> newData = this.createOrReuseData(this.data, newBits);
+             newData.palette.read(buffer, this.strategy.globalMap());
+diff --git a/net/minecraft/world/level/chunk/PalettedContainerFactory.java b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+index cd20a791b101548367ed53080f78e78bc7aa5d39..1170e9320c33d05e8eb275911406b12464637ae4 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainerFactory.java
++++ b/net/minecraft/world/level/chunk/PalettedContainerFactory.java
+@@ -29,11 +29,11 @@ public record PalettedContainerFactory(
+         return new PalettedContainerFactory(
+             blockStateStrategy,
+             defaultBlockState,
+-            PalettedContainer.codecRW(BlockState.CODEC, blockStateStrategy, defaultBlockState, null), // Paper - Anti-Xray
++            PalettedContainer.codecRW(new org.dreeam.leaf.util.CachedNbtCodec<>(BlockState.CODEC), blockStateStrategy, defaultBlockState, null), // Paper - Anti-Xray // Leaf - Cheaper chunk loading
+             biomeStrategy,
+             defaultBiome,
+             PalettedContainer.codecRO(biomes.holderByNameCodec(), biomeStrategy, defaultBiome)
+-            , PalettedContainer.codecRW(biomes.holderByNameCodec(), biomeStrategy, defaultBiome, null) // Paper // Paper - Anti-Xray
++            , PalettedContainer.codecRW(new org.dreeam.leaf.util.CachedNbtCodec<>(biomes.holderByNameCodec()), biomeStrategy, defaultBiome, null) // Paper // Paper - Anti-Xray // Leaf - Cheaper chunk loading
+         );
+     }
+ 
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 36f77f54a3db8e1514a673e7489a060b62580b63..252553c737c1e566d4f15811a62364cd62aa415d 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -328,6 +328,30 @@ public record SerializableChunkData(
+     }
+     // Paper end - starlight
+ 
++    // Leaf start - Do not save chunks nobody changed
++    private static final boolean SAVE_UNCHANGED_CHUNKS = Boolean.getBoolean("Leaf.saveUnchangedChunks");
++
++    public boolean matchesDisk(final int storedVersion, final int chunkX, final int chunkZ) {
++        return !SAVE_UNCHANGED_CHUNKS
++            && storedVersion == CURRENT_DATA_VERSION
++            && this.lightCorrect
++            && this.chunkPos.x() == chunkX && this.chunkPos.z() == chunkZ
++            && this.upgradeData.isEmpty()
++            && this.entities.isEmpty()
++            && this.nothingToPostProcess()
++            && this.heightmaps.keySet().containsAll(this.chunkStatus.heightmapsAfter());
++    }
++
++    private boolean nothingToPostProcess() {
++        for (final ShortList section : this.postProcessingSections) {
++            if (section != null && !section.isEmpty()) {
++                return false;
++            }
++        }
++        return true;
++    }
++    // Leaf end - Do not save chunks nobody changed
++
+     public ProtoChunk read(final ServerLevel level, final PoiManager poiManager, final RegionStorageInfo regionInfo, final ChunkPos pos) {
+         if (!Objects.equals(pos, this.chunkPos)) {
+             LOGGER.error("Chunk file at {} is in the wrong location; relocating. (Expected {}, got {})", pos, pos, this.chunkPos);
