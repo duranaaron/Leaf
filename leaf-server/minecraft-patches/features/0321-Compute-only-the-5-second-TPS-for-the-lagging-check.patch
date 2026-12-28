@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duranaaron <aaronduran2107@gmail.com>
+Date: Mon, 28 Dec 2026 15:36:53 +0100
+Subject: [PATCH] Compute only the 5-second TPS for the lagging check
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 1dad05cc37927e5f04106a961642327653d26789..fe748bb12b7b98f237cea835ab6c975a910e95b8 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -399,6 +399,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return avg;
+     }
+ 
++    // Leaf start - compute only the 5-second TPS for the lagging check
++    private double getTPS5s() {
++        synchronized (this.statsLock) {
++            return getTPS(this.tickTimes5s, this.tickRateManager().nanosecondsPerTick());
++        }
++    }
++    // Leaf end - compute only the 5-second TPS for the lagging check
++
+     public double[] getTPS() {
+         synchronized (this.statsLock) {
+             double @Nullable [] tps = this.tps;
+@@ -1391,7 +1399,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                         io.papermc.paper.configuration.GlobalConfiguration.get().misc.catchupTicks.or(5)
+                     );
+ 
+-                    lagging = getTPSIncluding5SecondsReadOnly()[0] < org.purpurmc.purpur.PurpurConfig.laggingThreshold; // Purpur - Lagging threshold // Gale - Purpur - 5-second TPS average
++                    lagging = this.getTPS5s() < org.purpurmc.purpur.PurpurConfig.laggingThreshold; // Purpur - Lagging threshold // Gale - Purpur - 5-second TPS average
+ 
+                     // adjust ticksBehind so that it is not greater-than catchup
+                     if (ticksBehind - catchup > 0L) {
