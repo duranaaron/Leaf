@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duranaaron <aaronduran2107@gmail.com>
+Date: Mon, 28 Dec 2026 15:36:53 +0100
+Subject: [PATCH] Skip spawn chunk collection when mob spawning is off
+
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 1624e8792d6002b675e8bcfe5ccd5f0993f0d8d2..7f1852ba241e7016fe2f0bb72fb8ece91652824b 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -628,6 +628,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         try {
+             profiler.popPush("filteringSpawningChunks");
++            if (!doMobSpawning && !this.level.isThundering()) {} else // Leaf - skip chunk collection without mob spawning
+             if (org.dreeam.leaf.config.modules.opt.OptimizeMobSpawning.enabled) { this.level.natureSpawnChunkMap.tick(this.level, spawningChunks); } else { this.chunkMap.collectSpawningChunks(spawningChunks); } // Leaf - optimize mob spawning
+             profiler.popPush("shuffleSpawningChunks");
+             // Paper start - chunk tick iteration optimisation
+@@ -688,7 +689,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         }
+ 
+         // Leaf start - Pufferfish - async mob spawning
+-        if (asyncCountMobs && !this.spawnCountPending) {
++        if (asyncCountMobs && doMobSpawning && !this.spawnCountPending) { // Leaf - skip mob counting without mob spawning
+             profiler.popPush("prepareAsyncSpawnCount");
+             if (this.asyncSpawnCostSampler == null) {
+                 this.asyncSpawnCostSampler = new NaturalSpawner.AsyncSpawnCostSampler(this.level);
