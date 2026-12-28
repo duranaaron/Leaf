@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duranaaron <aaronduran2107@gmail.com>
+Date: Mon, 28 Dec 2026 15:36:54 +0100
+Subject: [PATCH] Expire chunk tickets by deadline
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 887ec6eb8b583cb09bec4622ce2438ca700182df..a5e875520e467d4056b5703577368af904bff034 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -77,14 +77,36 @@ public final class ChunkHolderManager {
+     public final ReentrantAreaLock ticketLockArea;
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<TicketSet> tickets = new ConcurrentChainedLong2ReferenceHashTable<>();
+-    private final ConcurrentChainedLong2ReferenceHashTable<Long2IntOpenHashMap> sectionToChunkToExpireCount = new ConcurrentChainedLong2ReferenceHashTable<>();
++    private final ConcurrentChainedLong2ReferenceHashTable<ExpiringSection> sectionToChunkToExpireCount = new ConcurrentChainedLong2ReferenceHashTable<>();
+     final ChunkUnloadQueue unloadQueue;
+ 
+     private final ConcurrentChainedLong2ReferenceHashTable<NewChunkHolder> chunkHolders = ConcurrentChainedLong2ReferenceHashTable.createWithCapacity(16384, 0.25f);
+     public final org.dreeam.leaf.world.ChunkCache<NewChunkHolder> chunkHoldersNoSync; // Leaf - thread unsafe chunk map
+     private final ServerLevel world;
+     private final ChunkTaskScheduler taskScheduler;
+-    private long currentTick;
++    // Leaf start - expire tickets by deadline
++    private volatile long currentTick;
++
++    private static final class ExpiringSection extends it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap {
++        private volatile long nextExpireTick = Long.MAX_VALUE;
++
++        private ExpiringSection() {
++            this.defaultReturnValue(Long.MAX_VALUE);
++        }
++    }
++
++    private long setExpireTick(final Ticket ticket, final long removeDelay) {
++        return ticket.leaf$expireTick = removeDelay == NO_TIMEOUT_MARKER ? Long.MAX_VALUE : this.currentTick + Math.max(1L, removeDelay);
++    }
++
++    private void updateRemoveDelays(final TicketSet tickets) {
++        for (final Ticket ticket : tickets) {
++            if (ticket.leaf$expireTick != Long.MAX_VALUE) {
++                ((ChunkSystemTicket<?>)(Object)ticket).moonrise$setRemoveDelay(ticket.leaf$expireTick - this.currentTick);
++            }
++        }
++    }
++    // Leaf end - expire tickets by deadline
+ 
+     private final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = new ArrayDeque<>();
+     private final MultiThreadedQueue<NewChunkHolder> offThreadPendingFullLoadUpdate = new MultiThreadedQueue<>();
+@@ -429,6 +451,7 @@ public final class ChunkHolderManager {
+         try {
+             final TicketSet tickets = this.tickets.get(coordinate);
+ 
++            if (tickets != null) this.updateRemoveDelays(tickets); // Leaf - expire tickets by deadline
+             return tickets != null ? tickets.first().toString() : "no_ticket";
+         } finally {
+             if (ticketLock != null) {
+@@ -457,6 +480,7 @@ public final class ChunkHolderManager {
+                 return new ArrayList<>();
+             }
+ 
++            this.updateRemoveDelays(tickets); // Leaf - expire tickets by deadline
+             final List<Ticket> ret = new ArrayList<>(tickets.size());
+ 
+             for (final Ticket ticket : tickets) {
+@@ -504,6 +528,7 @@ public final class ChunkHolderManager {
+                         // removed before we acquired lock
+                         continue;
+                     }
++                    this.updateRemoveDelays(tickets); // Leaf - expire tickets by deadline
+                     ret.put(coord, tickets.copy());
+                 }
+             } finally {
+@@ -562,7 +587,7 @@ public final class ChunkHolderManager {
+         return this.addTicketAtLevel(type, CoordinateUtils.getChunkKey(chunkX, chunkZ), level, identifier);
+     }
+ 
+-    private void addExpireCount(final int chunkX, final int chunkZ) {
++    private void addExpireTick(final int chunkX, final int chunkZ, final long expireTick) { // Leaf - expire tickets by deadline
+         final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+ 
+         final int sectionShift = ((ChunkSystemServerLevel)this.world).moonrise$getRegionChunkShift();
+@@ -571,12 +596,21 @@ public final class ChunkHolderManager {
+             chunkZ >> sectionShift
+         );
+ 
+-        this.sectionToChunkToExpireCount.computeIfAbsent(sectionKey, (final long keyInMap) -> {
+-            return new Long2IntOpenHashMap();
+-        }).addTo(chunkKey, 1);
++        // Leaf start - expire tickets by deadline
++        final ExpiringSection section = this.sectionToChunkToExpireCount.computeIfAbsent(sectionKey, (final long keyInMap) -> {
++            return new ExpiringSection();
++        });
++        if (expireTick < section.get(chunkKey)) {
++            section.put(chunkKey, expireTick);
++        }
++        if (expireTick < section.nextExpireTick) {
++            section.nextExpireTick = expireTick;
++        }
++        // Leaf end - expire tickets by deadline
+     }
+ 
+-    private void removeExpireCount(final int chunkX, final int chunkZ) {
++    // Leaf start - expire tickets by deadline
++    private void removeExpireTick(final int chunkX, final int chunkZ, final TicketSet tickets) {
+         final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+ 
+         final int sectionShift = ((ChunkSystemServerLevel)this.world).moonrise$getRegionChunkShift();
+@@ -585,16 +619,15 @@ public final class ChunkHolderManager {
+             chunkZ >> sectionShift
+         );
+ 
+-        final Long2IntOpenHashMap removeCounts = this.sectionToChunkToExpireCount.get(sectionKey);
+-        final int prevCount = removeCounts.addTo(chunkKey, -1);
+-
+-        if (prevCount == 1) {
+-            removeCounts.remove(chunkKey);
+-            if (removeCounts.isEmpty()) {
++        if (tickets.nextExpireTick() == Long.MAX_VALUE) {
++            final ExpiringSection section = this.sectionToChunkToExpireCount.get(sectionKey);
++            section.remove(chunkKey);
++            if (section.isEmpty()) {
+                 this.sectionToChunkToExpireCount.remove(sectionKey);
+             }
+         }
+     }
++    // Leaf end - expire tickets by deadline
+ 
+     // supposed to return true if the ticket was added and did not replace another
+     // but, we always return false if the ticket cannot be added
+@@ -619,23 +652,23 @@ public final class ChunkHolderManager {
+                 return new TicketSet(4);
+             });
+ 
++            final long expireTick = this.setExpireTick(ticket, removeDelay); // Leaf - expire tickets by deadline
+             final int levelBefore = getTicketLevelAt(ticketsAtChunk);
+             final Ticket current = ticketsAtChunk.replace(ticket);
+             final int levelAfter = getTicketLevelAt(ticketsAtChunk);
+ 
+             if (current != ticket) {
+                 final long oldRemoveDelay = ((ChunkSystemTicket<T>)(Object)current).moonrise$getRemoveDelay();
+-                if (removeDelay != oldRemoveDelay) {
+-                    if (oldRemoveDelay != NO_TIMEOUT_MARKER && removeDelay == NO_TIMEOUT_MARKER) {
+-                        this.removeExpireCount(chunkX, chunkZ);
+-                    } else if (oldRemoveDelay == NO_TIMEOUT_MARKER) {
+-                        // since old != new, we have that NO_TIMEOUT_MARKER != new
+-                        this.addExpireCount(chunkX, chunkZ);
+-                    }
++                // Leaf start - expire tickets by deadline
++                if (removeDelay != NO_TIMEOUT_MARKER) {
++                    this.addExpireTick(chunkX, chunkZ, expireTick);
++                } else if (oldRemoveDelay != NO_TIMEOUT_MARKER) {
++                    this.removeExpireTick(chunkX, chunkZ, ticketsAtChunk);
+                 }
++                // Leaf end - expire tickets by deadline
+             } else {
+                 if (removeDelay != NO_TIMEOUT_MARKER) {
+-                    this.addExpireCount(chunkX, chunkZ);
++                    this.addExpireTick(chunkX, chunkZ, expireTick); // Leaf - expire tickets by deadline
+                 }
+                 this.addTicketCounter(type, chunk);
+             }
+@@ -710,8 +743,9 @@ public final class ChunkHolderManager {
+             // we should not change the ticket levels while the target region may be ticking
+             if (oldLevel != newLevel) {
+                 final Ticket unknownTicket = new Ticket(TicketType.UNKNOWN, level);
++                final long expireTick = this.setExpireTick(unknownTicket, ((ChunkSystemTicket<?>)(Object)unknownTicket).moonrise$getRemoveDelay()); // Leaf - expire tickets by deadline
+                 if (ticketsAtChunk.add(unknownTicket)) {
+-                    this.addExpireCount(chunkX, chunkZ);
++                    this.addExpireTick(chunkX, chunkZ, expireTick); // Leaf - expire tickets by deadline
+                     this.addTicketCounter(TicketType.UNKNOWN, chunk);
+                 } else {
+                     throw new IllegalStateException("Should have been able to add " + unknownTicket + " to " + ticketsAtChunk);
+@@ -720,7 +754,7 @@ public final class ChunkHolderManager {
+ 
+             final long removeDelay = ((ChunkSystemTicket<T>)(Object)ticket).moonrise$getRemoveDelay();
+             if (removeDelay != NO_TIMEOUT_MARKER) {
+-                this.removeExpireCount(chunkX, chunkZ);
++                this.removeExpireTick(chunkX, chunkZ, ticketsAtChunk); // Leaf - expire tickets by deadline
+             }
+ 
+             this.removeTicketCounter(type, chunk);
+@@ -801,19 +835,8 @@ public final class ChunkHolderManager {
+         }
+     }
+ 
+-    // ret true if expired
+-    public static boolean tickTicket(final Ticket ticket) {
+-        long removeDelay = ((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay();
+-        if (removeDelay == NO_TIMEOUT_MARKER) {
+-            return false;
+-        }
+-        --removeDelay;
+-        ((ChunkSystemTicket<?>)(Object)ticket).moonrise$setRemoveDelay(removeDelay);
+-        return removeDelay <= 0L;
+-    }
+-
+     public void tick() {
+-        ++this.currentTick;
++        final long currentTick = ++this.currentTick; // Leaf - expire tickets by deadline
+ 
+         final int sectionShift = ((ChunkSystemServerLevel)this.world).moonrise$getRegionChunkShift();
+ 
+@@ -822,13 +845,17 @@ public final class ChunkHolderManager {
+ 
+         Ticket[] removedList = new Ticket[4];
+ 
+-        for (final PrimitiveIterator.OfLong iterator = this.sectionToChunkToExpireCount.keyIterator(); iterator.hasNext();) {
+-            final long sectionKey = iterator.nextLong();
++        // Leaf start - expire tickets by deadline
++        for (final Iterator<ConcurrentChainedLong2ReferenceHashTable.TableEntry<ExpiringSection>> iterator = this.sectionToChunkToExpireCount.entryIterator(); iterator.hasNext();) {
++            final ConcurrentChainedLong2ReferenceHashTable.TableEntry<ExpiringSection> sectionEntry = iterator.next();
++            final long sectionKey = sectionEntry.getKey();
++            final ExpiringSection expiring = sectionEntry.getValue();
+ 
+-            if (!this.sectionToChunkToExpireCount.containsKey(sectionKey)) {
+-                // removed concurrently
++            if (expiring == null || expiring.nextExpireTick > currentTick) {
++                // removed concurrently, or nothing to expire yet
+                 continue;
+             }
++            // Leaf end - expire tickets by deadline
+ 
+             final int lowerChunkX = CoordinateUtils.getChunkX(sectionKey) << sectionShift;
+             final int lowerChunkZ = CoordinateUtils.getChunkZ(sectionKey) << sectionShift;
+@@ -843,17 +870,23 @@ public final class ChunkHolderManager {
+             );
+ 
+             try {
+-                final Long2IntOpenHashMap chunkToExpireCount = this.sectionToChunkToExpireCount.get(sectionKey);
++                final ExpiringSection chunkToExpireCount = this.sectionToChunkToExpireCount.get(sectionKey); // Leaf - expire tickets by deadline
+                 if (chunkToExpireCount == null) {
+                     // lost to some race
+                     continue;
+                 }
+ 
+-                for (final Iterator<Long2IntMap.Entry> iterator1 = chunkToExpireCount.long2IntEntrySet().fastIterator(); iterator1.hasNext();) {
+-                    final Long2IntMap.Entry entry = iterator1.next();
++                long nextExpireTick = Long.MAX_VALUE; // Leaf - expire tickets by deadline
++                for (final Iterator<it.unimi.dsi.fastutil.longs.Long2LongMap.Entry> iterator1 = chunkToExpireCount.long2LongEntrySet().fastIterator(); iterator1.hasNext();) {
++                    final it.unimi.dsi.fastutil.longs.Long2LongMap.Entry entry = iterator1.next();
++
++                    final long expireTick = entry.getLongValue();
++                    if (expireTick > currentTick) {
++                        nextExpireTick = Math.min(nextExpireTick, expireTick);
++                        continue;
++                    }
+ 
+                     final long chunkKey = entry.getLongKey();
+-                    final int expireCount = entry.getIntValue();
+ 
+                     final TicketSet tickets = this.tickets.get(chunkKey);
+                     final int levelBefore = getTicketLevelAt(tickets);
+@@ -861,7 +894,7 @@ public final class ChunkHolderManager {
+                     if (tickets.size() > removedList.length) {
+                         removedList = new Ticket[tickets.size()];
+                     }
+-                    final int removed = tickets.expireAndRemoveInto(removedList);
++                    final int removed = tickets.expireAndRemoveInto(removedList, currentTick);
+                     final int levelAfter = getTicketLevelAt(tickets);
+ 
+                     if (tickets.isEmpty()) {
+@@ -871,16 +904,12 @@ public final class ChunkHolderManager {
+                         this.updateTicketLevel(chunkKey, levelAfter);
+                     }
+ 
+-                    final int newExpireCount = expireCount - removed;
+-
+-                    if (newExpireCount == expireCount) {
+-                        continue;
+-                    }
+-
+-                    if (newExpireCount != 0) {
+-                        entry.setValue(newExpireCount);
+-                    } else {
++                    final long newExpireTick = tickets.nextExpireTick();
++                    if (newExpireTick == Long.MAX_VALUE) {
+                         iterator1.remove();
++                    } else {
++                        nextExpireTick = Math.min(nextExpireTick, newExpireTick);
++                        entry.setValue(newExpireTick);
+                     }
+ 
+                     for (int i = 0; i < removed; ++i) {
+@@ -888,6 +917,7 @@ public final class ChunkHolderManager {
+                     }
+                 }
+ 
++                chunkToExpireCount.nextExpireTick = nextExpireTick; // Leaf - expire tickets by deadline
+                 if (chunkToExpireCount.isEmpty()) {
+                     this.sectionToChunkToExpireCount.remove(sectionKey);
+                 }
+@@ -1613,7 +1643,7 @@ public final class ChunkHolderManager {
+                 ticketSerialized.addProperty("type", ticket.getType().toString());
+                 ticketSerialized.addProperty("level", Integer.valueOf(ticket.getTicketLevel()));
+                 ticketSerialized.addProperty("identifier", Objects.toString(((ChunkSystemTicket<?>)(Object)ticket).moonrise$getIdentifier()));
+-                ticketSerialized.addProperty("remove_tick", Long.valueOf(((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay()));
++                ticketSerialized.addProperty("remove_tick", Long.valueOf(ticket.leaf$expireTick == Long.MAX_VALUE ? NO_TIMEOUT_MARKER : ticket.leaf$expireTick - this.currentTick)); // Leaf - expire tickets by deadline
+             }
+         }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+index d8db8894324276eb3ec58b4883c5635b44c57847..ce37099680122ac8cec8d0f603c469b08028306e 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+@@ -170,7 +170,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         return true;
+     }
+ 
+-    public int expireAndRemoveInto(final Ticket[] array) {
++    public int expireAndRemoveInto(final Ticket[] array, final long currentTick) { // Leaf - expire tickets by deadline
+         Objects.checkFromIndexSize(0, this.size, array.length);
+ 
+         int removed = 0;
+@@ -184,7 +184,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+             }
+ 
+             final Ticket ticket = tickets[i++];
+-            if (!ChunkHolderManager.tickTicket(ticket)) {
++            if (ticket.leaf$expireTick > currentTick) { // Leaf - expire tickets by deadline
+                 continue;
+             }
+             array[removed++] = ticket;
+@@ -197,7 +197,7 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+         for (; i < len; ++i) {
+             final Ticket curr = tickets[i];
+-            if (!ChunkHolderManager.tickTicket(curr)) { // if test throws we're screwed
++            if (curr.leaf$expireTick > currentTick) { // Leaf - expire tickets by deadline
+                 tickets[lastIndex++] = curr;
+             } else {
+                 array[removed++] = curr;
+@@ -210,6 +210,16 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         return removed;
+     }
+ 
++    // Leaf start - expire tickets by deadline
++    public long nextExpireTick() {
++        long next = Long.MAX_VALUE;
++        for (int i = 0; i < this.size; ++i) {
++            next = Math.min(next, this.tickets[i].leaf$expireTick);
++        }
++        return next;
++    }
++    // Leaf end - expire tickets by deadline
++
+     @Override
+     public Iterator<Ticket> iterator() {
+         return new Itr();
+diff --git a/net/minecraft/server/level/Ticket.java b/net/minecraft/server/level/Ticket.java
+index b075d7f68a263422cfa1f35b1f896038d3c712dd..35d943b2f712d345dc7c4b118d5048668f9efd21 100644
+--- a/net/minecraft/server/level/Ticket.java
++++ b/net/minecraft/server/level/Ticket.java
+@@ -19,6 +19,7 @@ public class Ticket<T> implements Comparable<Ticket>, ca.spottedleaf.moonrise.pa
+     private final TicketType type;
+     private final int ticketLevel;
+     private long ticksLeft;
++    public long leaf$expireTick = Long.MAX_VALUE; // Leaf - expire tickets by deadline
+     // Paper start - add identifier
+     private T identifier; // Paper - rewrite chunk system
+ 
